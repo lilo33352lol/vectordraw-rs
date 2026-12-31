@@ -2,7 +2,11 @@ use crate::ffi::{
     recognize_smart_stroke, Document, FillKind, ShapeKind, SmartPattern, VdColor, VdRenderParams,
     VdShapeInfo, VdVec2,
 };
+use crate::plugins::{
+    ensure_plugins_dir_and_samples, execute_plugin_script, load_plugins, PluginEntry,
+};
 use eframe::egui;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -112,6 +116,13 @@ pub struct VectorDrawApp {
     export_path: String,
     status_msg: String,
     cursor_world: egui::Pos2,
+
+    // Plugins & Mods
+    plugins_open: bool,
+    plugins_dir: PathBuf,
+    plugins_list: Vec<PluginEntry>,
+    plugin_editor_name: String,
+    plugin_editor_code: String,
 }
 
 impl VectorDrawApp {
@@ -182,6 +193,13 @@ impl VectorDrawApp {
         title.set_text("VECTORDRAW COREL EDITION");
         doc.add_shape(&title);
 
+        let plugins_dir = PathBuf::from("plugins");
+        let plugins_list = ensure_plugins_dir_and_samples(&plugins_dir);
+        let first_code = plugins_list
+            .first()
+            .map(|p| p.code.clone())
+            .unwrap_or_else(|| "add_star(200, 200, 120, 120, 5, 0.45, 255, 200, 50, 255)\n".to_string());
+
         Self {
             doc,
             tool: Tool::Select,
@@ -212,6 +230,11 @@ impl VectorDrawApp {
             export_path: "vectordraw_export.svg".to_string(),
             status_msg: "Ready — C++ Engine + Rust egui (Corel Edition)".to_string(),
             cursor_world: egui::Pos2::ZERO,
+            plugins_open: false,
+            plugins_dir,
+            plugins_list,
+            plugin_editor_name: "my_mod".to_string(),
+            plugin_editor_code: first_code,
         }
     }
 
@@ -490,6 +513,13 @@ impl eframe::App for VectorDrawApp {
                     match self.export_png(&png_path) {
                         Ok(_) => self.status_msg = format!("Exported PNG: {}", png_path),
                         Err(e) => self.status_msg = format!("PNG error: {}", e),
+                    }
+                }
+                ui.separator();
+                if ui.selectable_label(self.plugins_open, "Plugins / Mods").clicked() {
+                    self.plugins_open = !self.plugins_open;
+                    if self.plugins_open {
+                        self.plugins_list = load_plugins(&self.plugins_dir);
                     }
                 }
             });
@@ -1586,6 +1616,95 @@ impl eframe::App for VectorDrawApp {
                     }
                 }
             });
+
+        if self.plugins_open {
+            let mut open = self.plugins_open;
+            let mut run_code: Option<String> = None;
+            let mut reload_plugins = false;
+
+            egui::Window::new("Plugins & Mods (.vdmod)")
+                .open(&mut open)
+                .default_width(520.0)
+                .default_height(420.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Folder: ./plugins/");
+                        if ui.button("Reload").clicked() {
+                            reload_plugins = true;
+                        }
+                    });
+                    ui.separator();
+
+                    ui.label("Installed Plugins:");
+                    ui.horizontal_wrapped(|ui| {
+                        for p in &self.plugins_list {
+                            if ui.button(format!("Run: {}", p.name)).clicked() {
+                                run_code = Some(p.code.clone());
+                            }
+                            if ui.small_button("Edit").clicked() {
+                                self.plugin_editor_name = p.name.clone();
+                                self.plugin_editor_code = p.code.clone();
+                            }
+                        }
+                    });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Mod Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.plugin_editor_name)
+                                .desired_width(180.0),
+                        );
+                        if ui.button("Run Script").clicked() {
+                            run_code = Some(self.plugin_editor_code.clone());
+                        }
+                        if ui.button("Save to plugins/").clicked() {
+                            let fname = format!(
+                                "{}.vdmod",
+                                self.plugin_editor_name
+                                    .trim()
+                                    .trim_end_matches(".vdmod")
+                            );
+                            let path = self.plugins_dir.join(fname);
+                            match std::fs::write(&path, &self.plugin_editor_code) {
+                                Ok(_) => {
+                                    self.status_msg = format!("Saved plugin: {}", path.display());
+                                    reload_plugins = true;
+                                }
+                                Err(e) => {
+                                    self.status_msg = format!("Save plugin error: {}", e);
+                                }
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.plugin_editor_code)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(12),
+                        );
+                    });
+                });
+
+            self.plugins_open = open;
+            if reload_plugins {
+                self.plugins_list = load_plugins(&self.plugins_dir);
+            }
+            if let Some(code) = run_code {
+                match execute_plugin_script(&mut self.doc, &mut self.selected_ids, &code) {
+                    Ok(n) => {
+                        self.dirty = true;
+                        self.status_msg = format!("Plugin executed: created {} objects", n);
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Plugin error: {}", e);
+                    }
+                }
+            }
+        }
     }
 }
 

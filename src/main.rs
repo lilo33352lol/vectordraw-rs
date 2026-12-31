@@ -2,6 +2,7 @@
 
 mod app;
 mod ffi;
+mod plugins;
 
 use app::VectorDrawApp;
 
