@@ -1,0 +1,56 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+
+      - name: Run tests
+        run: cargo test --verbose
+
+      - name: Build release .exe
+        run: cargo build --release
+
+      - name: Upload .exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VectorDraw-RS-Windows-x64
+          path: target/release/vectordraw-rs.exe
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Copy-Item target/release/vectordraw-rs.exe VectorDraw-RS-x64.exe
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF_NAME
+            gh release create "$tag" VectorDraw-RS-x64.exe --title "VectorDraw RS $tag" --notes "Windows x64 release build" --clobber
+          } else {
+            gh release delete latest -y 2>$null
+            gh release create latest VectorDraw-RS-x64.exe --title "VectorDraw RS (Latest)" --notes "Automated Windows x64 build from main" --prerelease
+          }
