@@ -2,6 +2,8 @@
 
 mod app;
 mod ffi;
+mod fonts;
+mod io;
 mod plugins;
 
 use app::VectorDrawApp;

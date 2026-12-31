@@ -2,6 +2,8 @@ use crate::ffi::{
     recognize_smart_stroke, Document, FillKind, ShapeKind, SmartPattern, VdColor, VdRenderParams,
     VdShapeInfo, VdVec2,
 };
+use crate::fonts::{cmyk_to_rgb, rgb_to_cmyk, FontRegistry, DEFAULT_CODE_FONT};
+use crate::io::{export_bmp, export_pdf, import_svg};
 use crate::plugins::{
     ensure_plugins_dir_and_samples, execute_plugin_script, load_plugins, PluginEntry,
 };
@@ -123,6 +125,17 @@ pub struct VectorDrawApp {
     plugins_list: Vec<PluginEntry>,
     plugin_editor_name: String,
     plugin_editor_code: String,
+
+    // CMYK, Fonts & Import
+    use_cmyk: bool,
+    import_svg_path: String,
+    fonts_open: bool,
+    font_registry: FontRegistry,
+    selected_font_idx: usize,
+    font_import_path: String,
+    font_stamp_text: String,
+    font_stamp_size: f32,
+    font_code_editor: String,
 }
 
 impl VectorDrawApp {
@@ -235,6 +248,15 @@ impl VectorDrawApp {
             plugins_list,
             plugin_editor_name: "my_mod".to_string(),
             plugin_editor_code: first_code,
+            use_cmyk: false,
+            import_svg_path: "input.svg".to_string(),
+            fonts_open: false,
+            font_registry: FontRegistry::new(PathBuf::from("fonts")),
+            selected_font_idx: 0,
+            font_import_path: "C:/Windows/Fonts/arial.ttf".to_string(),
+            font_stamp_text: "VECTOR FONT".to_string(),
+            font_stamp_size: 48.0,
+            font_code_editor: DEFAULT_CODE_FONT.to_string(),
         }
     }
 
@@ -494,28 +516,77 @@ impl eframe::App for VectorDrawApp {
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.export_path)
-                        .desired_width(140.0)
+                        .desired_width(130.0)
                         .hint_text("export.svg"),
                 );
-                if ui.button("Export SVG").clicked() {
-                    let svg = self.doc.export_svg();
-                    match std::fs::write(&self.export_path, svg) {
-                        Ok(_) => self.status_msg = format!("Exported SVG: {}", self.export_path),
-                        Err(e) => self.status_msg = format!("SVG error: {}", e),
+                ui.menu_button("Export", |ui| {
+                    let base = self
+                        .export_path
+                        .trim_end_matches(".svg")
+                        .trim_end_matches(".pdf")
+                        .trim_end_matches(".png")
+                        .trim_end_matches(".bmp")
+                        .to_string();
+                    if ui.button("Vector PDF (CMYK/RGB)").clicked() {
+                        let p = format!("{}.pdf", base);
+                        let bytes = export_pdf(&self.doc, self.use_cmyk);
+                        match std::fs::write(&p, bytes) {
+                            Ok(_) => self.status_msg = format!("Exported PDF ({}): {}", if self.use_cmyk { "CMYK" } else { "RGB" }, p),
+                            Err(e) => self.status_msg = format!("PDF error: {}", e),
+                        }
+                        ui.close_menu();
                     }
-                }
-                if ui.button("Export PNG").clicked() {
-                    let png_path = if self.export_path.ends_with(".svg") {
-                        self.export_path.trim_end_matches(".svg").to_string() + ".png"
-                    } else {
-                        self.export_path.clone() + ".png"
-                    };
-                    match self.export_png(&png_path) {
-                        Ok(_) => self.status_msg = format!("Exported PNG: {}", png_path),
-                        Err(e) => self.status_msg = format!("PNG error: {}", e),
+                    if ui.button("SVG Vector").clicked() {
+                        let p = format!("{}.svg", base);
+                        match std::fs::write(&p, self.doc.export_svg()) {
+                            Ok(_) => self.status_msg = format!("Exported SVG: {}", p),
+                            Err(e) => self.status_msg = format!("SVG error: {}", e),
+                        }
+                        ui.close_menu();
                     }
-                }
+                    if ui.button("PNG Image").clicked() {
+                        let p = format!("{}.png", base);
+                        match self.export_png(&p) {
+                            Ok(_) => self.status_msg = format!("Exported PNG: {}", p),
+                            Err(e) => self.status_msg = format!("PNG error: {}", e),
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("BMP Image").clicked() {
+                        let p = format!("{}.bmp", base);
+                        let (pw, ph) = self.doc.page_size();
+                        let w = pw.round().max(1.0) as u32;
+                        let h = ph.round().max(1.0) as u32;
+                        let rgba = self.doc.render_page(w as i32, h as i32);
+                        match std::fs::write(&p, export_bmp(w, h, &rgba)) {
+                            Ok(_) => self.status_msg = format!("Exported BMP: {}", p),
+                            Err(e) => self.status_msg = format!("BMP error: {}", e),
+                        }
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Import", |ui| {
+                    ui.label("SVG file path:");
+                    ui.text_edit_singleline(&mut self.import_svg_path);
+                    if ui.button("Import SVG onto Canvas").clicked() {
+                        match std::fs::read_to_string(&self.import_svg_path) {
+                            Ok(svg_txt) => {
+                                let n = import_svg(&mut self.doc, &svg_txt);
+                                self.dirty = true;
+                                self.status_msg = format!("Imported {} SVG shapes", n);
+                            }
+                            Err(e) => self.status_msg = format!("Import SVG error: {}", e),
+                        }
+                        ui.close_menu();
+                    }
+                });
+
                 ui.separator();
+                ui.checkbox(&mut self.use_cmyk, "CMYK");
+                if ui.selectable_label(self.fonts_open, "Fonts").clicked() {
+                    self.fonts_open = !self.fonts_open;
+                }
                 if ui.selectable_label(self.plugins_open, "Plugins / Mods").clicked() {
                     self.plugins_open = !self.plugins_open;
                     if self.plugins_open {
@@ -824,6 +895,43 @@ impl eframe::App for VectorDrawApp {
                                 changed = true;
                             }
                         });
+
+                        if self.use_cmyk {
+                            let [mut c, mut m, mut y, mut k] =
+                                rgb_to_cmyk(shape.fill.r, shape.fill.g, shape.fill.b);
+                            let mut cmyk_changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label("CMYK:");
+                                cmyk_changed |= ui.add(egui::DragValue::new(&mut c).range(0.0..=100.0).prefix("C:").suffix("%")).changed();
+                                cmyk_changed |= ui.add(egui::DragValue::new(&mut m).range(0.0..=100.0).prefix("M:").suffix("%")).changed();
+                                cmyk_changed |= ui.add(egui::DragValue::new(&mut y).range(0.0..=100.0).prefix("Y:").suffix("%")).changed();
+                                cmyk_changed |= ui.add(egui::DragValue::new(&mut k).range(0.0..=100.0).prefix("K:").suffix("%")).changed();
+                            });
+                            if cmyk_changed {
+                                let (r, g, b) = cmyk_to_rgb(c, m, y, k);
+                                shape.fill.r = r;
+                                shape.fill.g = g;
+                                shape.fill.b = b;
+                                changed = true;
+                            }
+                        } else {
+                            let mut r = shape.fill.r;
+                            let mut g = shape.fill.g;
+                            let mut b = shape.fill.b;
+                            let mut rgb_changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label("RGB:");
+                                rgb_changed |= ui.add(egui::DragValue::new(&mut r).prefix("R:")).changed();
+                                rgb_changed |= ui.add(egui::DragValue::new(&mut g).prefix("G:")).changed();
+                                rgb_changed |= ui.add(egui::DragValue::new(&mut b).prefix("B:")).changed();
+                            });
+                            if rgb_changed {
+                                shape.fill.r = r;
+                                shape.fill.g = g;
+                                shape.fill.b = b;
+                                changed = true;
+                            }
+                        }
 
                         if shape.fill_kind == FillKind::LinearGradient as i32 {
                             ui.horizontal(|ui| {
@@ -1704,6 +1812,109 @@ impl eframe::App for VectorDrawApp {
                     }
                 }
             }
+        }
+
+        if self.fonts_open {
+            let mut open = self.fonts_open;
+            egui::Window::new("Fonts & Code Font Studio")
+                .open(&mut open)
+                .default_width(540.0)
+                .default_height(460.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Import .ttf / .otf:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.font_import_path)
+                                .desired_width(240.0),
+                        );
+                        if ui.button("Import Font").clicked() {
+                            let p = PathBuf::from(self.font_import_path.trim());
+                            match self.font_registry.import_ttf_file(&p) {
+                                Ok(name) => {
+                                    self.selected_font_idx = self.font_registry.fonts.len().saturating_sub(1);
+                                    self.status_msg = format!("Imported font: {}", name);
+                                }
+                                Err(e) => self.status_msg = format!("Font import error: {}", e),
+                            }
+                        }
+                        if ui.button("Reload ./fonts/").clicked() {
+                            self.font_registry.reload();
+                        }
+                    });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Active Font:");
+                        let cur_name = self
+                            .font_registry
+                            .fonts
+                            .get(self.selected_font_idx)
+                            .map(|f| f.name().to_string())
+                            .unwrap_or_else(|| "None".to_string());
+                        egui::ComboBox::from_id_salt("font_select_cb")
+                            .selected_text(cur_name)
+                            .show_ui(ui, |ui| {
+                                for (i, f) in self.font_registry.fonts.iter().enumerate() {
+                                    ui.selectable_value(&mut self.selected_font_idx, i, f.name());
+                                }
+                            });
+
+                        ui.label("Size:");
+                        ui.add(egui::DragValue::new(&mut self.font_stamp_size).range(10.0..=200.0));
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Text:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.font_stamp_text)
+                                .desired_width(240.0),
+                        );
+                        if ui.button("Stamp Vector Text on Canvas").clicked() {
+                            let n = self.font_registry.stamp_text_as_vectors(
+                                &mut self.doc,
+                                self.selected_font_idx,
+                                &self.font_stamp_text,
+                                120.0,
+                                200.0,
+                                self.font_stamp_size,
+                                VdColor::from_egui(self.default_fill),
+                            );
+                            if n > 0 {
+                                self.dirty = true;
+                                self.status_msg = format!("Stamped {} vector glyph paths", n);
+                            } else {
+                                self.status_msg = "No glyphs stamped (check font/text)".to_string();
+                            }
+                        }
+                    });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.heading("Create Font via Code (.vdfont)");
+                        if ui.button("Compile & Save Font").clicked() {
+                            match self.font_registry.save_and_register_code_font(&self.font_code_editor) {
+                                Ok(name) => {
+                                    if let Some(idx) = self.font_registry.fonts.iter().position(|f| f.name() == name) {
+                                        self.selected_font_idx = idx;
+                                    }
+                                    self.status_msg = format!("Compiled custom font: {}", name);
+                                }
+                                Err(e) => self.status_msg = format!("Font code error: {}", e),
+                            }
+                        }
+                    });
+                    ui.label("Commands: font \"Name\", glyph 'A' { line(x0,y0,x1,y1); rect(x,y,w,h); circle(cx,cy,r); }");
+
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.font_code_editor)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(12),
+                        );
+                    });
+                });
+            self.fonts_open = open;
         }
     }
 }
